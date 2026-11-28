@@ -21,6 +21,15 @@ from . import settings
 ATTR_RE = re.compile(r'([A-Za-z0-9_-]+)="([^"]*)"')
 BANDWIDTH_RE = re.compile(r"(?:AVERAGE-)?BANDWIDTH=(\d+)", re.I)
 RESOLUTION_TAG_RE = re.compile(r"\s*(?:\[[^\]]+\]|\([^)]*\))")
+DRM_PATH_RE = re.compile(r"(?:^|/)(?:cdrm[^/]*|drm|chinadrm|widevine|playready|fairplay)(?:/|$)", re.I)
+
+
+def is_drm_url(url: str) -> bool:
+    parsed = urlparse(url)
+    target = f"{parsed.path}?{parsed.query}".lower()
+    if "cdrm" in target or "chinadrm" in target:
+        return True
+    return bool(DRM_PATH_RE.search(parsed.path))
 
 
 @dataclass(frozen=True)
@@ -175,6 +184,37 @@ def fetch_sample(
         return b"".join(chunks), final_url, transfer_ms
 
 
+def _ts_contains_clear_video(data: bytes, sync_offset: int) -> bool:
+    has_video_pes = False
+    has_audio_pes = False
+    for pos in range(sync_offset, len(data) - 187, 188):
+        if data[pos] != 0x47:
+            break
+        pid = ((data[pos + 1] & 0x1F) << 8) | data[pos + 2]
+        if pid == 0x1FFF:
+            continue
+        tsc = (data[pos + 3] >> 6) & 0x03
+        if tsc != 0:
+            return False
+        afc = (data[pos + 3] >> 4) & 0x03
+        if not (afc & 0x01) or not (data[pos + 1] & 0x40):
+            continue
+        if pid in {0x0000, 0x0001, 0x0010, 0x0011}:
+            continue
+        payload_start = pos + 4 + (1 + data[pos + 4] if (afc & 0x02) else 0)
+        if payload_start + 4 > pos + 188:
+            continue
+        if data[payload_start:payload_start + 3] == b"\x00\x00\x01":
+            stream_id = data[payload_start + 3]
+            if 0xE0 <= stream_id <= 0xEF or stream_id == 0xFD:
+                has_video_pes = True
+            elif 0xC0 <= stream_id <= 0xDF or stream_id == 0xBD:
+                has_audio_pes = True
+    if has_audio_pes and not has_video_pes:
+        return False
+    return True
+
+
 def looks_like_video_payload(data: bytes) -> bool:
     if len(data) < 564:
         return False
@@ -184,18 +224,31 @@ def looks_like_video_payload(data: bytes) -> bool:
     limit = min(188, len(data) - 376)
     for offset in range(limit):
         if data[offset] == 0x47 and data[offset + 188] == 0x47 and data[offset + 376] == 0x47:
-            return True
+            return _ts_contains_clear_video(data, offset)
     head = data[:4096]
-    return any(box in head for box in (b"ftyp", b"moov", b"moof", b"styp", b"sidx"))
+    if not any(box in head for box in (b"ftyp", b"moov", b"moof", b"styp", b"sidx")):
+        return False
+    if b"hdlr" in data and b"vide" not in data:
+        return False
+    return True
 
 
 def decode_manifest(url: str) -> tuple[str, str]:
+    if is_drm_url(url):
+        raise RuntimeError("DRM HLS is excluded")
     body, final_url = fetch(url, 500_000)
+    if is_drm_url(final_url):
+        raise RuntimeError("DRM HLS is excluded")
     text = body.decode("utf-8-sig", errors="replace")
     if not text.startswith("#EXTM3U"):
         raise RuntimeError("not HLS")
     upper = text.upper()
-    if "#EXT-X-KEY" in upper or "#EXT-X-SESSION-KEY" in upper:
+    if (
+        "#EXT-X-KEY" in upper
+        or "#EXT-X-SESSION-KEY" in upper
+        or "CHINADRM" in upper
+        or "#EXT-QQHLS-DRM" in upper
+    ):
         raise RuntimeError("encrypted HLS is excluded")
     return text, final_url
 
@@ -228,7 +281,7 @@ def choose_variant(manifest: str, base_url: str) -> str | None:
 
 
 def _probe_segment(segment_url: str) -> tuple[str, float]:
-    if not host_allowed(segment_url):
+    if not host_allowed(segment_url) or is_drm_url(segment_url):
         raise RuntimeError("segment host disallowed")
     sample_bytes = settings.PROBE_SAMPLE_BYTES
     segment, final_url, transfer_ms = fetch_sample(
@@ -236,6 +289,8 @@ def _probe_segment(segment_url: str) -> tuple[str, float]:
         sample_bytes=sample_bytes,
         range_header=f"bytes=0-{sample_bytes - 1}",
     )
+    if is_drm_url(final_url):
+        raise RuntimeError("DRM segment disallowed")
     if len(segment) < 16_384 or not looks_like_video_payload(segment):
         raise RuntimeError("segment is not playable video")
     throughput_mbps = round((len(segment) * 8.0) / (transfer_ms * 1000.0), 2)
@@ -245,7 +300,7 @@ def _probe_segment(segment_url: str) -> tuple[str, float]:
 
 
 def validate(url: str) -> Validated | None:
-    if not host_allowed(url):
+    if not host_allowed(url) or is_drm_url(url):
         return None
     started = time.monotonic()
     try:

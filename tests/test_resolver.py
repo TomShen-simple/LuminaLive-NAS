@@ -89,6 +89,42 @@ class PlaylistParsingTest(unittest.TestCase):
         self.assertFalse(resolver.looks_like_video_payload(b"<html><body>403 Forbidden</body></html>" * 30))
         self.assertTrue(resolver.looks_like_video_payload((b"\x47" + b"\x00" * 187) * 4))
 
+    def test_rejects_chinadrm_and_drm_urls_and_audio_only_streams(self) -> None:
+        self.assertTrue(
+            resolver.is_drm_url(
+                "https://ldncctvwbcdcnc.v.wscdns.com/ldncctvwbcd/cdrmldcctv1_1_720P/playlist.m3u8?wsApp=HLS"
+            )
+        )
+        self.assertTrue(resolver.is_drm_url("http://video10.qtv.com.cn/drm/qtv2at/manifest.m3u8"))
+        self.assertFalse(resolver.is_drm_url("http://107.150.60.122/live/cctv1hd.m3u8"))
+        with mock.patch.object(resolver, "host_allowed", return_value=True):
+            self.assertIsNone(
+                resolver.validate(
+                    "https://ldocctvwbcdbd.a.bdydns.com/ldocctvwbcd/cdrmldcctv2_1/index.m3u8?BR=td"
+                )
+            )
+            self.assertIsNone(resolver.validate("http://video10.qtv.com.cn/drm/qtv2at/manifest.m3u8"))
+
+        # Audio-only MPEG-TS (PID 0x0101, PUSI=1, PES stream_id 0xC0) is rejected
+        audio_pkt = bytearray(188)
+        audio_pkt[0] = 0x47
+        audio_pkt[1] = 0x41
+        audio_pkt[2] = 0x01
+        audio_pkt[3] = 0x10
+        audio_pkt[4:8] = b"\x00\x00\x01\xc0"
+        self.assertFalse(resolver.looks_like_video_payload(bytes(audio_pkt) * 4))
+
+        # Clear video MPEG-TS (PID 0x0100, PUSI=1, PES stream_id 0xE0) is accepted
+        video_pkt = bytearray(audio_pkt)
+        video_pkt[2] = 0x00
+        video_pkt[7] = 0xE0
+        self.assertTrue(resolver.looks_like_video_payload(bytes(video_pkt) + bytes(audio_pkt) * 3))
+
+        # Scrambled MPEG-TS packet (transport_scrambling_control != 0) is rejected
+        scrambled_pkt = bytearray(video_pkt)
+        scrambled_pkt[3] = 0x90
+        self.assertFalse(resolver.looks_like_video_payload(bytes(scrambled_pkt) * 4))
+
     def test_local_m3u_beats_slow_remote_and_prefers_higher_throughput(self) -> None:
         local_slow = resolver.Candidate("浙江卫视", "http://local.test/slow.m3u8", -1)
         local_fast = resolver.Candidate("浙江卫视", "http://local.test/fast.m3u8", -1)
