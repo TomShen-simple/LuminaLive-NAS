@@ -151,6 +151,8 @@ class PlaylistParsingTest(unittest.TestCase):
             local_path = Path(directory) / "local.m3u"
             local_path.write_text(local_m3u, encoding="utf-8")
             with mock.patch.object(resolver.settings, "LOCAL_M3U_PATH", local_path), mock.patch.object(
+                resolver.settings, "SOURCE_CACHE_DIR", Path(directory) / "sources"
+            ), mock.patch.object(
                 resolver.settings, "EXTRA_M3U_URLS", ()
             ), mock.patch.object(resolver, "host_allowed", return_value=True), mock.patch.object(
                 resolver, "fetch", return_value=(remote_m3u.encode("utf-8"), "https://remote.test/list.m3u")

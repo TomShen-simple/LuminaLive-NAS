@@ -51,14 +51,21 @@ def dashboard() -> dict:
     latencies = []
     for record in config_records(config):
         checked = current.get(record["id"], {})
-        latency = checked.get("validationMs") if isinstance(checked, dict) else None
-        if isinstance(latency, int):
+        if not isinstance(checked, dict):
+            checked = {}
+        latency = checked.get("validationMs")
+        down = bool(checked.get("down"))
+        online = isinstance(latency, int) and not down
+        if online:
             latencies.append(latency)
         channels.append({
             **record,
-            "online": isinstance(latency, int),
+            "online": online,
+            "down": down,
             "validationMs": latency,
-            "upstreamHost": checked.get("upstreamHost") if isinstance(checked, dict) else None,
+            "upstreamHost": checked.get("upstreamHost"),
+            "backups": checked.get("backups") if isinstance(checked.get("backups"), int) else 0,
+            "switchedAt": checked.get("switchedAt"),
         })
     requested = len(channels)
     published = sum(1 for item in channels if item["online"])
@@ -78,7 +85,12 @@ def dashboard() -> dict:
             "configured": [str(value) for value in config.get("source_playlists", [])],
             "environment": list(settings.EXTRA_M3U_URLS),
             "localExists": settings.LOCAL_M3U_PATH.exists(),
+            "status": [item for item in status.get("sources", []) if isinstance(item, dict)]
+            if isinstance(status.get("sources"), list) else [],
         },
+        "watchdog": status.get("watchdog") if isinstance(status.get("watchdog"), dict) else None,
+        "watchdogIntervalSeconds": settings.WATCHDOG_INTERVAL,
+        "backupSources": sum(item["backups"] for item in channels if item["online"]),
         "authRequired": bool(settings.ADMIN_TOKEN),
         "error": status.get("error"),
     }
