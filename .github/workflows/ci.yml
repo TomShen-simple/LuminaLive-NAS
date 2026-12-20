@@ -22,5 +22,7 @@ jobs:
       - run: python -m compileall -q app tests
       - run: cp .env.example .env
       - run: docker compose config --quiet
+      - run: docker compose -f compose.zspace.yaml config --quiet
+      - run: sh -n docker-entrypoint.sh
       - run: docker build -t lumina-live-nas:test .
 

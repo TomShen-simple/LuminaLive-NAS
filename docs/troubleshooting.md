@@ -9,6 +9,29 @@ curl -i http://NAS-IP:18780/healthz
 curl -i http://NAS-IP:18780/status.json
 ```
 
+## 图形界面一直“创建中”，项目删除不了
+
+常见于极空间低版本 ZOS 等旧版 Docker 环境，通常由以下原因叠加造成：
+
+1. **镜像还没下载完**：创建项目时界面会同时拉取镜像，网络慢时看起来像卡死。先在 NAS 的「镜像 / 仓库」页面单独下载 `s1mpleboy/lumina-live-nas:latest`，完成后再创建项目。
+2. **旧 Docker 不支持部分 Compose 配置**：`cpus`、`mem_limit`、`pids_limit`、`read_only`、`cap_drop` 等在旧内核或旧 Docker 上可能导致创建失败。改用 [`compose.zspace.yaml`](../compose.zspace.yaml) 兼容版。
+3. **之前卡住的容器还在**：再次创建会报 `container name "/lumina-live" is already in use`。
+
+已经卡住时的处理：
+
+- 在 NAS 的 Docker 应用设置里关闭再开启 Docker 服务（不同系统版本位置不同；找不到时重启 NAS），再删除项目；
+- 或通过 SSH 执行：
+
+```bash
+docker rm -f lumina-live
+```
+
+当前版本镜像已经精简（下载量约为旧版的四分之一），并修复了停止容器需要等待 30 秒的问题，正常情况下停止/删除会在数秒内完成。
+
+## 日志提示“不可写”
+
+日志出现 `错误：/config 不可写` 或 `/data 不可写` 时，容器不会反复重启，而是每隔 10～60 秒自动重试。为映射的文件夹授予读写权限后无需重建容器，稍等即可自动恢复。
+
 ## 首次启动 503
 
 首次启动需要下载源清单并读取真实视频分片。低性能 NAS 或网络较慢时可能需要 1～5 分钟。只要日志仍在运行且没有循环崩溃，继续等待即可。
@@ -40,6 +63,8 @@ HOST_PORT=18781
 ## 数据目录没有权限
 
 为运行 Docker 的系统服务授予 `config`、`data` 的读写权限。避免直接开放整个存储池权限。
+
+容器的健康状态（`healthy`）只表示 Web 服务在运行；首次扫描期间 `/healthz` 返回 503 属于正常现象。
 
 ## 内存或 CPU 占用高
 

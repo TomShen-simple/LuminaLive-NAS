@@ -63,7 +63,7 @@ ADMIN_TOKEN=请换成足够长的随机字符串
 详细说明：
 
 - [通用 Docker Compose 部署教程](docs/compose.md)
-- [极空间 Docker Compose 部署教程](docs/zspace.md)
+- [极空间 Docker Compose 部署教程](docs/zspace.md)（低版本 ZOS 或卡在“创建中”请用 [`compose.zspace.yaml`](compose.zspace.yaml)）
 - [NAS 兼容性与差异](docs/platforms.md)
 - [故障排查](docs/troubleshooting.md)
 

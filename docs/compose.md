@@ -87,6 +87,8 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    cap_add:
+      - DAC_OVERRIDE
     pids_limit: ${PIDS_LIMIT:-256}
     mem_limit: ${MEM_LIMIT:-1g}
     cpus: ${CPU_LIMIT:-2.0}
@@ -97,11 +99,11 @@ services:
         max-size: "${LOG_MAX_SIZE:-10m}"
         max-file: "${LOG_MAX_FILE:-3}"
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8780/healthz"]
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8780/api/info"]
       interval: 30s
       timeout: 8s
       retries: 3
-      start_period: ${HEALTH_START_PERIOD:-3m}
+      start_period: ${HEALTH_START_PERIOD:-30s}
 ```
 
 这个文件默认会：
@@ -110,8 +112,10 @@ services:
 - 把宿主机 `18780` 映射到容器 `8780`。
 - 把当前项目下的 `config`、`data` 持久化。
 - 限制日志大小，避免日志无限占满 NAS。
-- 去除多余 Linux 权限并启用只读根文件系统。
-- 首次扫描预留 3 分钟健康检查启动窗口。
+- 去除多余 Linux 权限并启用只读根文件系统（只保留写入挂载目录所需的 `DAC_OVERRIDE`）。
+- 健康检查只确认 Web 服务存活，容器启动约 30 秒后即显示 `healthy`；首次扫描（1～5 分钟）是否完成请看 `/healthz` 或 `/status.json`。
+
+如果 NAS 的 Docker / Compose 版本较旧，或图形界面一直停在“创建中”，改用仓库里的 [`compose.zspace.yaml`](../compose.zspace.yaml) 兼容版：它去掉了资源限制和加固项，也不依赖 `.env`。
 
 ## 四、可选 `.env` 配置
 
