@@ -1,5 +1,6 @@
 # 无需 .env 也能直接运行：mkdir -p config data && docker compose up -d
 # 如需改端口、目录或性能参数，请复制 .env.example 为 .env。
+# 极空间低版本 ZOS、旧版 Docker 或图形界面卡在“创建中”时，请改用 compose.zspace.yaml。
 services:
   lumina-live:
     image: ${IMAGE_NAME:-s1mpleboy/lumina-live-nas:latest}
@@ -35,6 +36,10 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    # NAS 图形界面新建的文件夹通常属于普通用户，去掉全部能力后容器内 root
+    # 无法写入 /config、/data。只加回 DAC_OVERRIDE，且仅作用于这两个挂载目录。
+    cap_add:
+      - DAC_OVERRIDE
     pids_limit: ${PIDS_LIMIT:-256}
     mem_limit: ${MEM_LIMIT:-1g}
     cpus: ${CPU_LIMIT:-2.0}
@@ -45,8 +50,9 @@ services:
         max-size: "${LOG_MAX_SIZE:-10m}"
         max-file: "${LOG_MAX_FILE:-3}"
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8780/healthz"]
+      # 只检查 Web 服务存活；列表是否生成请看 /healthz 或 /status.json。
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8780/api/info"]
       interval: 30s
       timeout: 8s
       retries: 3
-      start_period: ${HEALTH_START_PERIOD:-3m}
+      start_period: ${HEALTH_START_PERIOD:-30s}

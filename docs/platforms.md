@@ -2,7 +2,7 @@
 
 | 平台 | 建议方式 | 常见数据路径示例 | 注意事项 |
 |---|---|---|---|
-| 极空间 ZOS | Docker → Compose | 使用“存储位置”或“查询路径” | 新版支持相对路径和 `.env` |
+| 极空间 ZOS | Docker → Compose | 使用“存储位置”或“查询路径” | 新版支持相对路径和 `.env`；低版本或卡在“创建中”请用 `compose.zspace.yaml` |
 | 群晖 DSM 7.2+ | Container Manager → 项目 | `/volume1/docker/lumina-live` | 项目目录需有写权限 |
 | 威联通 QTS/QuTS | Container Station → 应用 | 共享文件夹实际路径 | Compose 版本因固件不同 |
 | 飞牛 fnOS | Docker Compose | 选择 Docker 数据目录 | 建议固定 NAS 局域网 IP |

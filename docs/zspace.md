@@ -2,25 +2,31 @@
 
 本教程使用公开镜像 `s1mpleboy/lumina-live-nas:latest`。不需要在极空间本地编译，也不需要配置 VPS、域名或公网端口。
 
+> **低版本 ZOS（如部分 Z4 机型）请务必按下面两点操作**，否则可能一直显示“创建中”且项目删除不了：
+>
+> 1. 先在「Docker → 镜像 → 仓库」搜索并下载 `s1mpleboy/lumina-live-nas`（`latest` 标签），下载完成后再创建 Compose 项目；
+> 2. 使用下文第三节的 **兼容版 Compose**（即仓库中的 [`compose.zspace.yaml`](../compose.zspace.yaml)），不要使用带资源限制的 `compose.yaml`。
+>
+> 已经卡住的处理方法见文末「一直显示“创建中”，项目删除不了」。
+
 ## 一、准备目录和文件
 
 1. 打开极空间「文件管理」。
 2. 在用于 Docker 数据的共享文件夹中新建 `lumina-live`。
 3. 在 `lumina-live` 中新建 `config` 和 `data`。
-4. 下载项目中的 `compose.yaml`。
-5. 可选：下载 `.env.example`，改名为 `.env`。
+4. 下载项目中的 `compose.zspace.yaml`（极空间兼容版，推荐），也可以直接复制第三节的内容。
+5. 在「Docker → 镜像 → 仓库」先下载镜像 `s1mpleboy/lumina-live-nas:latest`，等待下载完成。
 
 最终目录：
 
 ```text
 lumina-live/
-├── compose.yaml
-├── .env                 # 可选
+├── compose.zspace.yaml
 ├── config/
 └── data/
 ```
 
-不创建 `.env` 也可以部署，Compose 会使用默认端口 `18780`、相对目录和 Docker Hub 镜像。
+兼容版不需要 `.env`，端口、目录等参数直接写在文件里。新版 ZOS 想用 `.env` 调参的，也可以改用 `compose.yaml` + `.env`。
 
 ## 二、在极空间创建 Compose 项目
 
@@ -31,18 +37,19 @@ lumina-live/
 3. 点击「新建项目」。
 4. 项目名称填写 `lumina-live`。
 5. “存储位置/项目目录”选择刚创建的 `lumina-live` 文件夹。
-6. 选择“本地导入”上传 `compose.yaml`，或将其内容粘贴到编辑器。
-7. 如果界面支持环境变量文件，上传 `.env`；没有该选项也没关系。
-8. 确认镜像为 `s1mpleboy/lumina-live-nas:latest`。
-9. 点击「创建」「部署」或「启动」。
+6. 选择“本地导入”上传 `compose.zspace.yaml`，或将第三节内容粘贴到编辑器。
+7. 确认镜像为 `s1mpleboy/lumina-live-nas:latest`，且已在镜像页下载完成。
+8. 点击「创建」「部署」或「启动」。
 
-首次会下载多架构镜像并检测频道，一般等待 1～5 分钟。
+镜像已提前下载时，容器一般几秒内就会创建完成，约 30 秒后健康状态变为 `healthy`。之后后台开始首次检测频道，一般 1～5 分钟后订阅地址可用。
 
-## 三、极空间可直接粘贴的 Compose
+## 三、极空间可直接粘贴的 Compose（兼容版）
 
-如果不想上传文件，可在 Compose 编辑器粘贴：
+如果不想上传文件，可在 Compose 编辑器粘贴以下内容（与仓库中的 `compose.zspace.yaml` 相同）：
 
 ```yaml
+version: "3.3"
+
 services:
   lumina-live:
     image: s1mpleboy/lumina-live-nas:latest
@@ -54,38 +61,23 @@ services:
       TZ: Asia/Shanghai
       REFRESH_INTERVAL: "1800"
       HTTP_TIMEOUT: "10"
-      CHANNEL_WORKERS: "24"
+      # 低性能机型可改为 "8"。
+      CHANNEL_WORKERS: "12"
       MAX_CANDIDATES_PER_CHANNEL: "8"
       ALLOW_PRIVATE_UPSTREAMS: "false"
       LOG_LEVEL: INFO
     volumes:
+      # 若提示相对路径无效，把左侧换成极空间「查询路径」返回的完整路径。
       - ./config:/config
       - ./data:/data
-    read_only: true
-    tmpfs:
-      - /tmp:size=128m,mode=1777
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
-    pids_limit: 256
-    mem_limit: 1g
-    cpus: 2.0
-    stop_grace_period: 30s
     logging:
       driver: json-file
       options:
-        max-size: 10m
+        max-size: "10m"
         max-file: "3"
-    healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8780/healthz"]
-      interval: 30s
-      timeout: 8s
-      retries: 3
-      start_period: 3m
 ```
 
-这份极空间版使用固定默认值，适合只粘贴一个文件的场景。
+这份兼容版去掉了 CPU/内存/进程数限制、只读根文件系统和权限裁剪等选项。这些选项在低版本 ZOS 的旧 Docker 上可能导致容器创建失败或界面卡住；对家庭局域网使用没有实际影响。
 
 ## 四、处理极空间目录路径
 
@@ -116,9 +108,9 @@ volumes:
 在「Docker → 容器 → lumina-live」中检查：
 
 - 容器状态为“运行中”。
-- 首次扫描期间健康状态可能是 `starting`。
-- 扫描完成后健康状态为 `healthy`。
-- 日志没有持续重复退出或权限错误。
+- 启动约 30 秒后健康状态为 `healthy`（只表示 Web 服务正常，不代表频道已检测完）。
+- 首次频道检测需要 1～5 分钟，期间访问 `/healthz` 返回 503 属正常现象。
+- 日志没有持续重复退出；若出现 `/config 不可写`、`/data 不可写`，按第十一节处理权限。
 
 浏览器访问：
 
@@ -196,21 +188,21 @@ ports:
 
 ### 低性能机型
 
-将环境和资源限制调整为：
+把 `environment` 中的检测并发调低：
 
 ```yaml
 environment:
   CHANNEL_WORKERS: "8"
-mem_limit: 512m
-cpus: 1.0
 ```
+
+兼容版默认不设置 CPU/内存限制。新版 ZOS 使用 `compose.yaml` 时，可在 `.env` 中设置 `MEM_LIMIT=512m`、`CPU_LIMIT=1.0`。
 
 ## 九、更新版本
 
 在极空间 Compose 项目中：
 
-1. 停止项目或选择重新部署。
-2. 选择“重新拉取镜像/拉取最新镜像”。
+1. 先在「镜像」页把 `s1mpleboy/lumina-live-nas:latest` 更新到最新（低版本 ZOS 建议这样做，避免在项目里拉镜像卡住）。
+2. 停止项目或选择重新部署；如界面提供“重新拉取镜像”也可勾选。
 3. 重新创建容器。
 4. 保留原项目目录和卷映射。
 
@@ -218,8 +210,8 @@ cpus: 1.0
 
 ```bash
 cd /项目实际路径/lumina-live
-docker compose pull
-docker compose up -d --remove-orphans
+docker compose -f compose.zspace.yaml pull
+docker compose -f compose.zspace.yaml up -d --remove-orphans
 ```
 
 更新镜像不会删除 `config` 和 `data`。
@@ -229,8 +221,7 @@ docker compose up -d --remove-orphans
 备份整个 `lumina-live` 文件夹即可，重点包括：
 
 ```text
-compose.yaml
-.env
+compose.zspace.yaml   # 或 compose.yaml + .env
 config/
 data/
 ```
@@ -244,6 +235,23 @@ data/
 
 ## 十一、极空间常见问题
 
+### 一直显示“创建中”，项目删除不了
+
+原因通常是：镜像还没下载完（创建项目时界面同时在拉镜像）、旧版 Docker 不支持 `compose.yaml` 里的资源限制选项，或者上一次卡住的容器还占着 `lumina-live` 这个名字。
+
+处理步骤：
+
+1. 在 Docker 应用的设置中关闭再开启 Docker（不同 ZOS 版本位置不同；找不到时重启极空间），然后删除卡住的项目和名为 `lumina-live` 的容器。
+   能用 SSH 的话也可以执行 `docker rm -f lumina-live`。
+2. 在「镜像 → 仓库」先下载 `s1mpleboy/lumina-live-nas:latest`，确认下载完成。
+3. 用第三节的兼容版 Compose 重新创建项目。
+
+新版镜像已精简到原来约四分之一大小，并修复了停止容器要等 30 秒的问题，正常情况下停止、删除都能在几秒内完成。若此前拉取过旧镜像，请先在镜像页更新到最新版。
+
+### 日志提示 `/config 不可写` 或 `/data 不可写`
+
+容器不会因此反复重启，而是每隔 10～60 秒自动重试。到「文件管理」中给 `lumina-live/config`、`lumina-live/data` 授予读写权限，稍等片刻即可自动恢复，无需重建容器。
+
 ### 镜像下载失败
 
 - 确认镜像名称为 `s1mpleboy/lumina-live-nas:latest`。
@@ -252,9 +260,8 @@ data/
 
 ### 容器一直 `unhealthy`
 
-- 首次部署先等待 5 分钟。
-- 查看容器日志，确认远程 M3U 和 HLS 域名可访问。
-- 检查 `config`、`data` 是否有写权限。
+- 健康检查只确认 Web 服务存活，启动 30 秒后仍不健康说明服务没有起来。
+- 查看容器日志：多数是 `config`、`data` 没有写权限，或端口 `18780` 被占用。
 
 ### Web 页面能开但频道很少
 

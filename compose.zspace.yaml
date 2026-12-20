@@ -1,0 +1,39 @@
+# 极空间 / 低版本 NAS 兼容版 Compose。
+#
+# 适用于：极空间低版本 ZOS、旧版 Docker / docker-compose、图形界面一直“创建中”
+# 或创建后删除不了的情况。与 compose.yaml 的区别：
+#   - 去掉 cpus / mem_limit / pids_limit 等资源限制（旧内核或旧 Docker 可能不支持，
+#     会导致容器创建失败或界面卡住）；
+#   - 去掉 read_only / tmpfs / cap_drop / security_opt 等加固项，避免目录权限问题；
+#   - 不依赖 .env 变量插值，所有值直接写死，可整段粘贴到极空间 Compose 编辑器；
+#   - 健康检查沿用镜像内置的轻量检查（只确认 Web 服务存活）。
+#
+# 部署前建议先在极空间「Docker → 镜像 → 仓库」单独下载镜像
+# s1mpleboy/lumina-live-nas:latest，下载完成后再创建本项目。
+version: "3.3"
+
+services:
+  lumina-live:
+    image: s1mpleboy/lumina-live-nas:latest
+    container_name: lumina-live
+    restart: unless-stopped
+    ports:
+      - "18780:8780"
+    environment:
+      TZ: Asia/Shanghai
+      REFRESH_INTERVAL: "1800"
+      HTTP_TIMEOUT: "10"
+      # 低性能机型可改为 "8"。
+      CHANNEL_WORKERS: "12"
+      MAX_CANDIDATES_PER_CHANNEL: "8"
+      ALLOW_PRIVATE_UPSTREAMS: "false"
+      LOG_LEVEL: INFO
+    volumes:
+      # 若提示相对路径无效，把左侧换成极空间「查询路径」返回的完整路径。
+      - ./config:/config
+      - ./data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
