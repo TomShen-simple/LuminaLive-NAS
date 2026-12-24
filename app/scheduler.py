@@ -44,6 +44,7 @@ def run_once() -> None:
             "keptPreviousPlaylist": settings.PLAYLIST_PATH.exists(),
             "state": "error",
             "refreshing": False,
+            "playlists": getattr(exc, "playlists", previous.get("playlists", [])),
             "channels": previous.get("channels", {}),
             "published": previous.get("published", 0),
             "requested": previous.get("requested", 0),

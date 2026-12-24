@@ -74,6 +74,7 @@ def dashboard() -> dict:
         "averageValidationMs": round(sum(latencies) / len(latencies)) if latencies else None,
         "p95ValidationMs": percentile(latencies, 0.95),
         "channels": channels,
+        "playlists": status.get("playlists") if isinstance(status.get("playlists"), list) else [],
         "sources": {
             "configured": [str(value) for value in config.get("source_playlists", [])],
             "environment": list(settings.EXTRA_M3U_URLS),
