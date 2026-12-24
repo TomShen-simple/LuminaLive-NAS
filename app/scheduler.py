@@ -5,7 +5,7 @@ import logging
 import time
 
 from . import settings
-from .resolver import atomic_write, refresh, utc_now, watchdog
+from .resolver import RefreshError, atomic_write, refresh, utc_now, watchdog
 
 
 logging.basicConfig(
@@ -52,6 +52,8 @@ def run_once() -> None:
         for key in ("watchdog", "sources", "backupSources"):
             if key in previous:
                 status[key] = previous[key]
+        if isinstance(exc, RefreshError):
+            status["sources"] = exc.sources
         atomic_write(settings.STATUS_PATH, json.dumps(status, ensure_ascii=False, indent=2) + "\n")
 
 

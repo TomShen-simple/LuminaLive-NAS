@@ -159,7 +159,8 @@ ADMIN_TOKEN=
 | `DATA_DIR` | `./data` | 生成列表、状态和备份 |
 | `REFRESH_INTERVAL` | `1800` | 重新检测间隔，单位秒，最小 300 |
 | `CHANNEL_WORKERS` | `24` | 并发检测数；弱性能 NAS 建议 6～12 |
-| `HTTP_TIMEOUT` | `10` | 单次上游请求超时，单位秒 |
+| `HTTP_TIMEOUT` | `10` | 单次网络操作超时，单位秒 |
+| `PROBE_TIMEOUT` | `15` | 检测单个直播源的总时限，单位秒；不会低于 `HTTP_TIMEOUT` |
 | `ALLOW_PRIVATE_UPSTREAMS` | `false` | 是否允许访问局域网/私网 IPTV 源 |
 | `EXTRA_M3U_URLS` | 空 | 额外远程 M3U，多个地址用英文逗号分隔 |
 | `ADMIN_TOKEN` | 空 | 反向代理或远程管理时使用的管理令牌 |

@@ -46,7 +46,28 @@ docker rm -f lumina-live
 
 ## 远程 M3U 显示“下载失败，使用缓存”
 
-默认来源托管在 GitHub，国内网络访问不稳定时会下载失败。此时会自动使用最近一次成功下载的副本（默认最长 7 天，`SOURCE_CACHE_DAYS`），频道检测照常进行。如果长期显示“下载失败”，可以在“M3U 管理”中换成你能稳定访问的地址。
+原地址和备用地址都下载失败时，会自动使用最近一次成功下载的副本（默认最长 7 天，`SOURCE_CACHE_DAYS`），频道检测照常进行。如果长期显示“下载失败”，可以在“M3U 管理”中换成你能稳定访问的地址。
+
+## 健康度只有个位数
+
+健康度 = 通过验证的频道数 ÷ 配置的频道总数。突然只剩百分之几，通常不是频道都坏了，而是远程 M3U 列表没有下载下来。
+
+1. 打开控制台首页。列表下载失败时，页面顶部会列出失败的地址和原因，状态显示为“来源异常”。
+2. 查看日志中的 `playlist download failed`：
+
+   ```bash
+   docker compose logs --tail=300 lumina-live | grep playlist
+   ```
+
+3. 国内网络经常无法直连 `raw.githubusercontent.com`。公开的 GitHub 列表下载失败时，程序会依次尝试 jsDelivr 的 `gcore`、`testingcf` 节点、GitHub 原地址和 `fastly` 节点，旧的 `channels.json` 不用修改也能生效。带查询参数的地址可能含有私有令牌，不会转发给镜像。
+4. 全部地址都失败时，会使用最近一次成功下载的副本（默认最长 7 天，`SOURCE_CACHE_DAYS`）。首次部署还没有副本，请检查 NAS 的 DNS 和外网连接，或在“M3U 管理”中换成 NAS 能访问的列表。
+
+列表都正常但健康度仍偏低时，多半是带宽不足导致测速不达标，可以调低并发和门槛：
+
+```dotenv
+CHANNEL_WORKERS=12
+MIN_STREAM_MBPS=1.0
+```
 
 ## 频道少或缺少某个卫视
 

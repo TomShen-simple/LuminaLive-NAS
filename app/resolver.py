@@ -4,25 +4,44 @@ import concurrent.futures
 import hashlib
 import ipaddress
 import json
+import logging
 import os
 import re
 import shutil
 import socket
+import ssl
 import tempfile
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from http.client import HTTPException
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlparse
-from urllib.request import Request, urlopen
+from urllib.request import Request
 
 from . import settings
+from .http_client import read_chunks, urlopen
 
 
 ATTR_RE = re.compile(r'([A-Za-z0-9_-]+)="([^"]*)"')
 BANDWIDTH_RE = re.compile(r"(?:AVERAGE-)?BANDWIDTH=(\d+)", re.I)
 RESOLUTION_TAG_RE = re.compile(r"\s*(?:\[[^\]]+\]|\([^)]*\))")
 DRM_PATH_RE = re.compile(r"(?:^|/)(?:cdrm[^/]*|drm|chinadrm|widevine|playready|fairplay)(?:/|$)", re.I)
+
+GITHUB_RAW_RE = re.compile(
+    r"https://raw\.githubusercontent\.com/([^/]+)/([^/]+)/(?:refs/heads/)?([^/]+)/(.+)", re.I
+)
+JSDELIVR_RE = re.compile(r"https://[a-z]+\.jsdelivr\.net/gh/([^/]+)/([^/@]+)@([^/]+)/(.+)", re.I)
+# raw.githubusercontent.com is often reset on mainland China networks. These serve
+# the same public files; fastly comes late because its copies can lag by a day.
+GITHUB_MIRRORS = (
+    "https://gcore.jsdelivr.net/gh/{0}/{1}@{2}/{3}",
+    "https://testingcf.jsdelivr.net/gh/{0}/{1}@{2}/{3}",
+    "https://raw.githubusercontent.com/{0}/{1}/{2}/{3}",
+    "https://fastly.jsdelivr.net/gh/{0}/{1}@{2}/{3}",
+)
+LOG = logging.getLogger("lumina.resolver")
 
 
 def is_drm_url(url: str) -> bool:
@@ -47,6 +66,12 @@ class Validated:
     media_url: str
     segment_url: str
     throughput_mbps: float = 0.0
+
+
+class RefreshError(RuntimeError):
+    def __init__(self, message: str, sources: list[dict]) -> None:
+        super().__init__(message)
+        self.sources = sources
 
 
 def utc_now() -> str:
@@ -139,16 +164,26 @@ def _redirect_host_allowed(original_url: str, final_url: str) -> bool:
     return host_allowed(final_url)
 
 
-def fetch(url: str, limit: int = 1_000_000, range_header: str | None = None) -> tuple[bytes, str]:
+def _deadline(seconds: float) -> float:
+    return time.monotonic() + seconds
+
+
+def fetch(
+    url: str,
+    limit: int = 1_000_000,
+    range_header: str | None = None,
+    deadline: float | None = None,
+) -> tuple[bytes, str]:
+    deadline = _deadline(settings.PROBE_TIMEOUT) if deadline is None else deadline
     headers = {"User-Agent": settings.USER_AGENT, "Accept": "*/*"}
     if range_header:
         headers["Range"] = range_header
     request = Request(url, headers=headers)
-    with urlopen(request, timeout=settings.HTTP_TIMEOUT) as response:
+    with urlopen(request, timeout=settings.HTTP_TIMEOUT, deadline=deadline) as response:
         final_url = response.geturl()
         if not _redirect_host_allowed(url, final_url):
             raise RuntimeError("redirect target disallowed")
-        body = response.read(limit + 1)
+        body = b"".join(read_chunks(response, limit + 1, deadline))
         if len(body) > limit:
             raise RuntimeError("response too large")
         return body, final_url
@@ -158,31 +193,26 @@ def fetch_sample(
     url: str,
     sample_bytes: int = settings.PROBE_SAMPLE_BYTES,
     range_header: str | None = None,
+    deadline: float | None = None,
 ) -> tuple[bytes, str, int]:
     """Download up to ``sample_bytes`` and return ``(data, final_url, transfer_ms)``.
 
     Servers that ignore ``Range`` and return ``200 OK`` with a full segment are
     capped cleanly at ``sample_bytes`` instead of failing as ``response too large``.
     """
+    deadline = _deadline(settings.PROBE_TIMEOUT) if deadline is None else deadline
     headers = {"User-Agent": settings.USER_AGENT, "Accept": "*/*"}
     if range_header:
         headers["Range"] = range_header
     request = Request(url, headers=headers)
     started = time.monotonic()
-    with urlopen(request, timeout=settings.HTTP_TIMEOUT) as response:
+    with urlopen(request, timeout=settings.HTTP_TIMEOUT, deadline=deadline) as response:
         final_url = response.geturl()
         if not _redirect_host_allowed(url, final_url):
             raise RuntimeError("redirect target disallowed")
-        chunks: list[bytes] = []
-        total = 0
-        while total < sample_bytes:
-            chunk = response.read(min(16_384, sample_bytes - total))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            total += len(chunk)
+        data = b"".join(read_chunks(response, sample_bytes, deadline))
         transfer_ms = max(1, round((time.monotonic() - started) * 1000))
-        return b"".join(chunks), final_url, transfer_ms
+        return data, final_url, transfer_ms
 
 
 def _ts_contains_clear_video(data: bytes, sync_offset: int) -> bool:
@@ -234,10 +264,10 @@ def looks_like_video_payload(data: bytes) -> bool:
     return True
 
 
-def decode_manifest(url: str) -> tuple[str, str]:
+def decode_manifest(url: str, deadline: float | None = None) -> tuple[str, str]:
     if is_drm_url(url):
         raise RuntimeError("DRM HLS is excluded")
-    body, final_url = fetch(url, 500_000)
+    body, final_url = fetch(url, 500_000, deadline=deadline)
     if is_drm_url(final_url):
         raise RuntimeError("DRM HLS is excluded")
     text = body.decode("utf-8-sig", errors="replace")
@@ -285,6 +315,7 @@ def _probe_segment(
     segment_url: str,
     sample_bytes: int | None = None,
     min_mbps: float | None = None,
+    deadline: float | None = None,
 ) -> tuple[str, float]:
     if not host_allowed(segment_url) or is_drm_url(segment_url):
         raise RuntimeError("segment host disallowed")
@@ -294,6 +325,7 @@ def _probe_segment(
         segment_url,
         sample_bytes=sample_bytes,
         range_header=f"bytes=0-{sample_bytes - 1}",
+        deadline=deadline,
     )
     if is_drm_url(final_url):
         raise RuntimeError("DRM segment disallowed")
@@ -319,9 +351,10 @@ def validate(
     if not host_allowed(url) or is_drm_url(url):
         return None
     started = time.monotonic()
+    deadline = started + settings.PROBE_TIMEOUT
     try:
         if urlparse(url).path.lower().endswith(".ts"):
-            final_url, throughput_mbps = _probe_segment(url, sample_bytes, min_mbps)
+            final_url, throughput_mbps = _probe_segment(url, sample_bytes, min_mbps, deadline)
             return Validated(
                 url=url,
                 elapsed_ms=round((time.monotonic() - started) * 1000),
@@ -329,13 +362,13 @@ def validate(
                 segment_url=final_url,
                 throughput_mbps=throughput_mbps,
             )
-        manifest, final_url = decode_manifest(url)
+        manifest, final_url = decode_manifest(url, deadline)
         variants = rank_variants(manifest, final_url)
         targets = variants[:2] if variants else [(0, final_url)]
         for idx, (variant_bw, target_url) in enumerate(targets):
             try:
                 if variants:
-                    sub_manifest, media_url = decode_manifest(target_url)
+                    sub_manifest, media_url = decode_manifest(target_url, deadline)
                 else:
                     sub_manifest, media_url = manifest, target_url
                 if "#EXT-X-ENDLIST" in sub_manifest or "#EXTINF:" not in sub_manifest:
@@ -348,7 +381,7 @@ def validate(
                     continue
                 chosen_uri = uris[-2] if len(uris) >= 2 else uris[-1]
                 segment_url = urljoin(media_url, chosen_uri)
-                probed_segment_url, throughput_mbps = _probe_segment(segment_url, sample_bytes, min_mbps)
+                probed_segment_url, throughput_mbps = _probe_segment(segment_url, sample_bytes, min_mbps, deadline)
                 has_fallback = idx + 1 < len(targets)
                 if has_fallback and variant_bw > 0 and throughput_mbps < (variant_bw / 1_000_000.0) * 1.1:
                     continue
@@ -359,10 +392,10 @@ def validate(
                     segment_url=probed_segment_url,
                     throughput_mbps=throughput_mbps,
                 )
-            except (OSError, RuntimeError, UnicodeError, ValueError):
+            except (OSError, RuntimeError, ValueError, HTTPException):
                 continue
         return None
-    except (OSError, RuntimeError, UnicodeError, ValueError):
+    except (OSError, RuntimeError, ValueError, HTTPException):
         return None
 
 
@@ -383,47 +416,97 @@ def requested_channels(config: dict) -> tuple[dict[str, dict], list[tuple[str, s
     return lookup, ordered
 
 
+def playlist_urls(url: str) -> list[str]:
+    """Return ``url`` followed by equivalent mirrors for public GitHub files."""
+    match = GITHUB_RAW_RE.fullmatch(url) or JSDELIVR_RE.fullmatch(url)
+    # A query may carry a private-repository token; never derive mirrors from it.
+    if not match or urlparse(url).query:
+        return [url]
+    return list(dict.fromkeys([url, *(mirror.format(*match.groups()) for mirror in GITHUB_MIRRORS)]))
+
+
+def describe_error(exc: BaseException) -> str:
+    if isinstance(exc, HTTPError):
+        return f"HTTP {exc.code}"
+    reason = exc.reason if isinstance(exc, URLError) and isinstance(exc.reason, BaseException) else exc
+    if isinstance(reason, ConnectionResetError):
+        return "连接被重置"
+    if isinstance(reason, TimeoutError):
+        return "连接超时"
+    if isinstance(reason, ConnectionRefusedError):
+        return "连接被拒绝"
+    if isinstance(reason, socket.gaierror):
+        return "域名解析失败"
+    if isinstance(reason, ssl.SSLError):
+        return "HTTPS 握手失败"
+    # Other exception types can quote the full URL, including a token.
+    if isinstance(reason, (RuntimeError, OSError)) and str(reason):
+        return str(reason)[:120]
+    return type(reason).__name__
+
+
+def source_id(url: str) -> str:
+    return hashlib.sha256(url.encode("utf-8")).hexdigest()[:20]
+
+
 def _source_cache_path(url: str) -> Path:
-    digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:20]
-    return settings.SOURCE_CACHE_DIR / f"{digest}.m3u"
+    return settings.SOURCE_CACHE_DIR / f"{source_id(url)}.m3u"
 
 
-def load_source(url: str) -> tuple[str | None, dict]:
-    """Download one remote M3U; fall back to its last good local copy.
+def load_source(source_url: str) -> tuple[str | None, dict]:
+    """Download one remote M3U: configured URL, then mirrors, then the cached copy.
 
     Public lists are mostly hosted on GitHub, which is often unreachable from
     mainland networks. Without a fallback a single failed download would leave
     that round with no candidates at all.
     """
-    info: dict = {"url": url, "state": "failed", "entries": 0}
-    # DNS failure or poisoning (e.g. GitHub resolving to 0.0.0.0) also lands
-    # here; it must still fall back to the cached copy below.
-    if not host_allowed(url):
-        info["error"] = "DNS 解析失败或解析到内网地址"
-    else:
+    parsed = urlparse(source_url)
+    # The report ends up in status.json and the log, so it names the source
+    # without its query, which may hold a token.
+    info: dict = {
+        "id": source_id(source_url),
+        "source": f"{parsed.hostname or ''}{parsed.path}",
+        "state": "failed",
+        "entries": 0,
+    }
+    for url in playlist_urls(source_url):
+        host, path = urlparse(url).hostname or "", urlparse(url).path
         try:
-            text = fetch(url, 2_000_000)[0].decode("utf-8-sig", errors="replace")
+            # DNS failure or poisoning (e.g. GitHub resolving to 0.0.0.0) lands here.
+            if not host_allowed(url):
+                raise RuntimeError("DNS 解析失败或解析到内网地址")
+            body, _ = fetch(url, 2_000_000, deadline=_deadline(settings.PLAYLIST_TIMEOUT))
+            text = body.decode("utf-8-sig", errors="replace")
             entries = len(parse_m3u(text))
-            if entries:
-                info.update(state="fresh", entries=entries)
-                try:
-                    atomic_write(_source_cache_path(url), text)
-                except OSError:
-                    pass
-                return text, info
-            info["error"] = "no playable entries"
-        except (OSError, RuntimeError, ValueError) as exc:
-            info["error"] = str(exc)[:200]
-    cache = _source_cache_path(url)
+            if not entries:
+                raise RuntimeError("内容不是有效的 M3U 列表")
+        except (OSError, RuntimeError, ValueError, HTTPException) as exc:
+            error = describe_error(exc)
+            LOG.warning("playlist download failed: host=%s path=%s reason=%s", host, path, error)
+            info.setdefault("error", error)
+            continue
+        if url != source_url:
+            LOG.info("playlist served by mirror: host=%s path=%s", host, path)
+        info.pop("error", None)
+        info.update(state="fresh", entries=entries, servedBy=host, mirror=url != source_url)
+        try:
+            cache = _source_cache_path(source_url)
+            if not atomic_write(cache, text):
+                os.utime(cache)  # unchanged content is still a fresh copy
+        except OSError:
+            pass
+        return text, info
+    cache = _source_cache_path(source_url)
     try:
-        age = time.time() - cache.stat().st_mtime
-        if age <= settings.SOURCE_CACHE_MAX_AGE:
+        modified = cache.stat().st_mtime
+        if time.time() - modified <= settings.SOURCE_CACHE_MAX_AGE:
             text = cache.read_text(encoding="utf-8", errors="replace")
             info.update(
                 state="cached",
                 entries=len(parse_m3u(text)),
-                cachedAt=datetime.fromtimestamp(cache.stat().st_mtime, timezone.utc).isoformat(timespec="seconds"),
+                cachedAt=datetime.fromtimestamp(modified, timezone.utc).isoformat(timespec="seconds"),
             )
+            LOG.info("playlist served from cache: source=%s cachedAt=%s", info["source"], info["cachedAt"])
             return text, info
     except OSError:
         pass
@@ -693,7 +776,7 @@ def refresh() -> dict:
             if ranked:
                 selection[channel_id] = [_selection_entry(candidate, checked) for candidate, checked in ranked]
     if not selection:
-        raise RuntimeError("no playable channels found; previous playlist kept")
+        raise RefreshError("no playable channels found; previous playlist kept", sources)
     rendered = render(config, {channel_id: _entry_validated(entries[0]) for channel_id, entries in selection.items()})
     backup_playlist()
     changed = atomic_write(settings.PLAYLIST_PATH, rendered)
