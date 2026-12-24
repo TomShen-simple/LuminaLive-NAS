@@ -1,8 +1,8 @@
 {
   "playlist_name": "LuminaLive NAS 直播",
   "source_playlists": [
-    "https://raw.githubusercontent.com/best-fan/iptv-sources/main/cn_cctv_status.m3u8",
-    "https://raw.githubusercontent.com/best-fan/iptv-sources/main/cn_province_status.m3u8",
+    "https://gcore.jsdelivr.net/gh/best-fan/iptv-sources@main/cn_cctv_status.m3u8",
+    "https://gcore.jsdelivr.net/gh/best-fan/iptv-sources@main/cn_province_status.m3u8",
     "https://iptv-org.github.io/iptv/countries/cn.m3u"
   ],
   "groups": [

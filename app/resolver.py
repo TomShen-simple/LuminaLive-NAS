@@ -3,25 +3,44 @@ from __future__ import annotations
 import concurrent.futures
 import ipaddress
 import json
+import logging
 import os
 import re
 import shutil
 import socket
+import ssl
 import tempfile
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from http.client import HTTPException
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlparse
-from urllib.request import Request, urlopen
+from urllib.request import Request
 
 from . import settings
+from .http_client import read_chunks, urlopen
 
 
 ATTR_RE = re.compile(r'([A-Za-z0-9_-]+)="([^"]*)"')
 BANDWIDTH_RE = re.compile(r"(?:AVERAGE-)?BANDWIDTH=(\d+)", re.I)
 RESOLUTION_TAG_RE = re.compile(r"\s*(?:\[[^\]]+\]|\([^)]*\))")
 DRM_PATH_RE = re.compile(r"(?:^|/)(?:cdrm[^/]*|drm|chinadrm|widevine|playready|fairplay)(?:/|$)", re.I)
+
+GITHUB_RAW_RE = re.compile(
+    r"https://raw\.githubusercontent\.com/([^/]+)/([^/]+)/(?:refs/heads/)?([^/]+)/(.+)", re.I
+)
+JSDELIVR_RE = re.compile(r"https://[a-z]+\.jsdelivr\.net/gh/([^/]+)/([^/@]+)@([^/]+)/(.+)", re.I)
+# raw.githubusercontent.com is often reset on mainland China networks. These serve
+# the same public files; fastly comes late because its copies can lag by a day.
+GITHUB_MIRRORS = (
+    "https://gcore.jsdelivr.net/gh/{0}/{1}@{2}/{3}",
+    "https://testingcf.jsdelivr.net/gh/{0}/{1}@{2}/{3}",
+    "https://raw.githubusercontent.com/{0}/{1}/{2}/{3}",
+    "https://fastly.jsdelivr.net/gh/{0}/{1}@{2}/{3}",
+)
+LOG = logging.getLogger("lumina.resolver")
 
 
 def is_drm_url(url: str) -> bool:
@@ -46,6 +65,34 @@ class Validated:
     media_url: str
     segment_url: str
     throughput_mbps: float = 0.0
+
+
+@dataclass(frozen=True)
+class PlaylistResult:
+    """Outcome of downloading one configured remote playlist."""
+
+    url: str
+    text: str = ""
+    entries: int = 0
+    served_by: str = ""
+    error: str = ""
+
+    def report(self) -> dict:
+        # status.json is readable without a token: leave out credentials and queries.
+        parsed = urlparse(self.url)
+        return {
+            "source": f"{parsed.hostname or ''}{parsed.path}",
+            "ok": not self.error,
+            "entries": self.entries,
+            "servedBy": self.served_by or None,
+            "error": self.error or None,
+        }
+
+
+class RefreshError(RuntimeError):
+    def __init__(self, message: str, playlists: list[dict]) -> None:
+        super().__init__(message)
+        self.playlists = playlists
 
 
 def utc_now() -> str:
@@ -138,16 +185,26 @@ def _redirect_host_allowed(original_url: str, final_url: str) -> bool:
     return host_allowed(final_url)
 
 
-def fetch(url: str, limit: int = 1_000_000, range_header: str | None = None) -> tuple[bytes, str]:
+def _deadline(seconds: float) -> float:
+    return time.monotonic() + seconds
+
+
+def fetch(
+    url: str,
+    limit: int = 1_000_000,
+    range_header: str | None = None,
+    deadline: float | None = None,
+) -> tuple[bytes, str]:
+    deadline = _deadline(settings.PROBE_TIMEOUT) if deadline is None else deadline
     headers = {"User-Agent": settings.USER_AGENT, "Accept": "*/*"}
     if range_header:
         headers["Range"] = range_header
     request = Request(url, headers=headers)
-    with urlopen(request, timeout=settings.HTTP_TIMEOUT) as response:
+    with urlopen(request, timeout=settings.HTTP_TIMEOUT, deadline=deadline) as response:
         final_url = response.geturl()
         if not _redirect_host_allowed(url, final_url):
             raise RuntimeError("redirect target disallowed")
-        body = response.read(limit + 1)
+        body = b"".join(read_chunks(response, limit + 1, deadline))
         if len(body) > limit:
             raise RuntimeError("response too large")
         return body, final_url
@@ -157,31 +214,26 @@ def fetch_sample(
     url: str,
     sample_bytes: int = settings.PROBE_SAMPLE_BYTES,
     range_header: str | None = None,
+    deadline: float | None = None,
 ) -> tuple[bytes, str, int]:
     """Download up to ``sample_bytes`` and return ``(data, final_url, transfer_ms)``.
 
     Servers that ignore ``Range`` and return ``200 OK`` with a full segment are
     capped cleanly at ``sample_bytes`` instead of failing as ``response too large``.
     """
+    deadline = _deadline(settings.PROBE_TIMEOUT) if deadline is None else deadline
     headers = {"User-Agent": settings.USER_AGENT, "Accept": "*/*"}
     if range_header:
         headers["Range"] = range_header
     request = Request(url, headers=headers)
     started = time.monotonic()
-    with urlopen(request, timeout=settings.HTTP_TIMEOUT) as response:
+    with urlopen(request, timeout=settings.HTTP_TIMEOUT, deadline=deadline) as response:
         final_url = response.geturl()
         if not _redirect_host_allowed(url, final_url):
             raise RuntimeError("redirect target disallowed")
-        chunks: list[bytes] = []
-        total = 0
-        while total < sample_bytes:
-            chunk = response.read(min(16_384, sample_bytes - total))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            total += len(chunk)
+        data = b"".join(read_chunks(response, sample_bytes, deadline))
         transfer_ms = max(1, round((time.monotonic() - started) * 1000))
-        return b"".join(chunks), final_url, transfer_ms
+        return data, final_url, transfer_ms
 
 
 def _ts_contains_clear_video(data: bytes, sync_offset: int) -> bool:
@@ -233,10 +285,10 @@ def looks_like_video_payload(data: bytes) -> bool:
     return True
 
 
-def decode_manifest(url: str) -> tuple[str, str]:
+def decode_manifest(url: str, deadline: float | None = None) -> tuple[str, str]:
     if is_drm_url(url):
         raise RuntimeError("DRM HLS is excluded")
-    body, final_url = fetch(url, 500_000)
+    body, final_url = fetch(url, 500_000, deadline=deadline)
     if is_drm_url(final_url):
         raise RuntimeError("DRM HLS is excluded")
     text = body.decode("utf-8-sig", errors="replace")
@@ -280,7 +332,7 @@ def choose_variant(manifest: str, base_url: str) -> str | None:
     return ranked[0][1] if ranked else None
 
 
-def _probe_segment(segment_url: str) -> tuple[str, float]:
+def _probe_segment(segment_url: str, deadline: float | None = None) -> tuple[str, float]:
     if not host_allowed(segment_url) or is_drm_url(segment_url):
         raise RuntimeError("segment host disallowed")
     sample_bytes = settings.PROBE_SAMPLE_BYTES
@@ -288,6 +340,7 @@ def _probe_segment(segment_url: str) -> tuple[str, float]:
         segment_url,
         sample_bytes=sample_bytes,
         range_header=f"bytes=0-{sample_bytes - 1}",
+        deadline=deadline,
     )
     if is_drm_url(final_url):
         raise RuntimeError("DRM segment disallowed")
@@ -303,9 +356,10 @@ def validate(url: str) -> Validated | None:
     if not host_allowed(url) or is_drm_url(url):
         return None
     started = time.monotonic()
+    deadline = started + settings.PROBE_TIMEOUT
     try:
         if urlparse(url).path.lower().endswith(".ts"):
-            final_url, throughput_mbps = _probe_segment(url)
+            final_url, throughput_mbps = _probe_segment(url, deadline)
             return Validated(
                 url=url,
                 elapsed_ms=round((time.monotonic() - started) * 1000),
@@ -313,13 +367,13 @@ def validate(url: str) -> Validated | None:
                 segment_url=final_url,
                 throughput_mbps=throughput_mbps,
             )
-        manifest, final_url = decode_manifest(url)
+        manifest, final_url = decode_manifest(url, deadline)
         variants = rank_variants(manifest, final_url)
         targets = variants[:2] if variants else [(0, final_url)]
         for idx, (variant_bw, target_url) in enumerate(targets):
             try:
                 if variants:
-                    sub_manifest, media_url = decode_manifest(target_url)
+                    sub_manifest, media_url = decode_manifest(target_url, deadline)
                 else:
                     sub_manifest, media_url = manifest, target_url
                 if "#EXT-X-ENDLIST" in sub_manifest or "#EXTINF:" not in sub_manifest:
@@ -332,7 +386,7 @@ def validate(url: str) -> Validated | None:
                     continue
                 chosen_uri = uris[-2] if len(uris) >= 2 else uris[-1]
                 segment_url = urljoin(media_url, chosen_uri)
-                probed_segment_url, throughput_mbps = _probe_segment(segment_url)
+                probed_segment_url, throughput_mbps = _probe_segment(segment_url, deadline)
                 has_fallback = idx + 1 < len(targets)
                 if has_fallback and variant_bw > 0 and throughput_mbps < (variant_bw / 1_000_000.0) * 1.1:
                     continue
@@ -343,10 +397,10 @@ def validate(url: str) -> Validated | None:
                     segment_url=probed_segment_url,
                     throughput_mbps=throughput_mbps,
                 )
-            except (OSError, RuntimeError, UnicodeError, ValueError):
+            except (OSError, RuntimeError, ValueError, HTTPException):
                 continue
         return None
-    except (OSError, RuntimeError, UnicodeError, ValueError):
+    except (OSError, RuntimeError, ValueError, HTTPException):
         return None
 
 
@@ -367,18 +421,74 @@ def requested_channels(config: dict) -> tuple[dict[str, dict], list[tuple[str, s
     return lookup, ordered
 
 
-def collect_candidates(config: dict) -> dict[str, list[Candidate]]:
+def playlist_urls(url: str) -> list[str]:
+    """Return ``url`` followed by equivalent mirrors for public GitHub files."""
+    match = GITHUB_RAW_RE.fullmatch(url) or JSDELIVR_RE.fullmatch(url)
+    # A query may carry a private-repository token; never derive mirrors from it.
+    if not match or urlparse(url).query:
+        return [url]
+    return list(dict.fromkeys([url, *(mirror.format(*match.groups()) for mirror in GITHUB_MIRRORS)]))
+
+
+def describe_error(exc: BaseException) -> str:
+    if isinstance(exc, HTTPError):
+        return f"HTTP {exc.code}"
+    reason = exc.reason if isinstance(exc, URLError) and isinstance(exc.reason, BaseException) else exc
+    if isinstance(reason, ConnectionResetError):
+        return "连接被重置"
+    if isinstance(reason, TimeoutError):
+        return "连接超时"
+    if isinstance(reason, ConnectionRefusedError):
+        return "连接被拒绝"
+    if isinstance(reason, socket.gaierror):
+        return "域名解析失败"
+    if isinstance(reason, ssl.SSLError):
+        return "HTTPS 握手失败"
+    if isinstance(reason, RuntimeError):
+        return str(reason)[:120]
+    return type(reason).__name__
+
+
+def fetch_playlist(source_url: str) -> PlaylistResult:
+    first_error = ""
+    for url in playlist_urls(source_url):
+        host = urlparse(url).hostname or ""
+        try:
+            if not host_allowed(url):
+                raise RuntimeError("域名无法解析，或指向未放行的内网地址")
+            body, _ = fetch(url, 2_000_000, deadline=_deadline(settings.PLAYLIST_TIMEOUT))
+            text = body.decode("utf-8-sig", errors="replace")
+            entries = len(parse_m3u(text))
+            if not entries:
+                raise RuntimeError("内容不是有效的 M3U 列表")
+        except (OSError, RuntimeError, ValueError, HTTPException) as exc:
+            error = describe_error(exc)
+            LOG.warning("playlist download failed: host=%s path=%s reason=%s", host, urlparse(url).path, error)
+            first_error = first_error or error
+            continue
+        if url != source_url:
+            LOG.info("playlist served by mirror: host=%s path=%s", host, urlparse(url).path)
+        return PlaylistResult(source_url, text=text, entries=entries, served_by=host)
+    return PlaylistResult(source_url, error=first_error)
+
+
+def fetch_playlists(config: dict) -> list[PlaylistResult]:
+    source_urls = [str(value) for value in config["source_playlists"]] + list(settings.EXTRA_M3U_URLS)
+    if not source_urls:
+        return []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(source_urls))) as executor:
+        return list(executor.map(fetch_playlist, source_urls))
+
+
+def collect_candidates(
+    config: dict, playlists: list[PlaylistResult] | None = None
+) -> dict[str, list[Candidate]]:
     lookup, _ = requested_channels(config)
     result: dict[str, list[Candidate]] = {}
-    source_urls = [str(value) for value in config["source_playlists"]] + list(settings.EXTRA_M3U_URLS)
-    for source_order, source_url in enumerate(source_urls):
-        if not host_allowed(source_url):
-            continue
-        try:
-            text = fetch(source_url, 2_000_000)[0].decode("utf-8-sig", errors="replace")
-        except (OSError, RuntimeError):
-            continue
-        for candidate in parse_m3u(text, source_order):
+    if playlists is None:
+        playlists = fetch_playlists(config)
+    for source_order, playlist in enumerate(playlists):
+        for candidate in parse_m3u(playlist.text, source_order):
             record = lookup.get(candidate.name.casefold())
             if record:
                 result.setdefault(record["id"], []).append(candidate)
@@ -486,7 +596,9 @@ def render(config: dict, selected: dict[str, Validated]) -> str:
 def refresh() -> dict:
     started = time.monotonic()
     config = load_config()
-    pool = collect_candidates(config)
+    playlists = fetch_playlists(config)
+    reports = [playlist.report() for playlist in playlists]
+    pool = collect_candidates(config, playlists)
     selected: dict[str, Validated] = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=settings.CHANNEL_WORKERS) as executor:
         futures = [executor.submit(resolve_channel, channel_id, values) for channel_id, values in pool.items()]
@@ -495,7 +607,7 @@ def refresh() -> dict:
             if checked:
                 selected[channel_id] = checked
     if not selected:
-        raise RuntimeError("no playable channels found; previous playlist kept")
+        raise RefreshError("no playable channels found; previous playlist kept", reports)
     rendered = render(config, selected)
     backup_playlist()
     changed = atomic_write(settings.PLAYLIST_PATH, rendered)
@@ -506,6 +618,7 @@ def refresh() -> dict:
         "published": len(selected),
         "requested": sum(len(group.get("channels", [])) for group in config["groups"]),
         "changed": changed,
+        "playlists": reports,
         "channels": {
             channel_id: {
                 "upstreamHost": urlparse(item.url).hostname,

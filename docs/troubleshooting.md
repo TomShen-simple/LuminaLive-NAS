@@ -36,6 +36,27 @@ docker rm -f lumina-live
 
 首次启动需要下载源清单并读取真实视频分片。低性能 NAS 或网络较慢时可能需要 1～5 分钟。只要日志仍在运行且没有循环崩溃，继续等待即可。
 
+## 健康度只有个位数
+
+健康度 = 通过验证的频道数 ÷ 配置的频道总数。突然只剩百分之几，通常不是频道都坏了，而是远程 M3U 列表没有下载下来。
+
+1. 打开控制台首页。列表下载失败时，页面顶部会列出失败的地址和原因，状态显示为“来源异常”。
+2. 查看日志中的 `playlist download failed`：
+
+   ```bash
+   docker compose logs --tail=300 lumina-live | grep playlist
+   ```
+
+3. 国内网络经常无法直连 `raw.githubusercontent.com`。公开的 GitHub 列表下载失败时，程序会依次尝试 jsDelivr 的 `gcore`、`testingcf` 节点、GitHub 原地址和 `fastly` 节点，旧的 `channels.json` 不用修改也能生效。带查询参数的地址可能含有私有令牌，不会转发给镜像。
+4. 全部地址都失败时，请检查 NAS 的 DNS 和外网连接，或在“M3U 管理”中换成 NAS 能访问的列表。
+
+列表都正常但健康度仍偏低时，多半是带宽不足导致测速不达标，可以调低并发和门槛：
+
+```dotenv
+CHANNEL_WORKERS=12
+MIN_STREAM_MBPS=1.0
+```
+
 ## 频道少或缺少某个卫视
 
 项目只发布本轮真实分片验证通过的频道。上游失效、地区限制或运营商路由都会导致频道临时缺席。可以在 `config/local.m3u` 添加自己的合法备用源，并在 `channels.json` 增加别名。
