@@ -5,7 +5,7 @@ import math
 from urllib.parse import urlparse
 
 from . import settings
-from .resolver import ATTR_RE, atomic_write, load_config, requested_channels, utc_now
+from .resolver import ATTR_RE, atomic_write, load_config, requested_channels, source_id, utc_now
 
 
 MAX_M3U_BYTES = 1_000_000
@@ -43,6 +43,17 @@ def percentile(values: list[int], percentage: float) -> int | None:
     return ordered[index]
 
 
+def source_status(status: dict, urls: list[str]) -> list[dict]:
+    """Download reports of the last scan, limited to sources that are still configured."""
+    by_id = {source_id(url): url for url in urls}
+    reports = status.get("sources")
+    return [
+        {**item, "url": by_id[item["id"]]}
+        for item in (reports if isinstance(reports, list) else [])
+        if isinstance(item, dict) and item.get("id") in by_id
+    ]
+
+
 def dashboard() -> dict:
     config = load_config(settings.CHANNELS_PATH)
     status = read_status()
@@ -51,15 +62,23 @@ def dashboard() -> dict:
     latencies = []
     for record in config_records(config):
         checked = current.get(record["id"], {})
-        latency = checked.get("validationMs") if isinstance(checked, dict) else None
-        if isinstance(latency, int):
+        if not isinstance(checked, dict):
+            checked = {}
+        latency = checked.get("validationMs")
+        down = bool(checked.get("down"))
+        online = isinstance(latency, int) and not down
+        if online:
             latencies.append(latency)
         channels.append({
             **record,
-            "online": isinstance(latency, int),
+            "online": online,
+            "down": down,
             "validationMs": latency,
-            "upstreamHost": checked.get("upstreamHost") if isinstance(checked, dict) else None,
+            "upstreamHost": checked.get("upstreamHost"),
+            "backups": checked.get("backups") if isinstance(checked.get("backups"), int) else 0,
+            "switchedAt": checked.get("switchedAt"),
         })
+    configured = [str(value) for value in config.get("source_playlists", [])]
     requested = len(channels)
     published = sum(1 for item in channels if item["online"])
     return {
@@ -74,12 +93,15 @@ def dashboard() -> dict:
         "averageValidationMs": round(sum(latencies) / len(latencies)) if latencies else None,
         "p95ValidationMs": percentile(latencies, 0.95),
         "channels": channels,
-        "playlists": status.get("playlists") if isinstance(status.get("playlists"), list) else [],
         "sources": {
-            "configured": [str(value) for value in config.get("source_playlists", [])],
+            "configured": configured,
             "environment": list(settings.EXTRA_M3U_URLS),
             "localExists": settings.LOCAL_M3U_PATH.exists(),
+            "status": source_status(status, [*configured, *settings.EXTRA_M3U_URLS]),
         },
+        "watchdog": status.get("watchdog") if isinstance(status.get("watchdog"), dict) else None,
+        "watchdogIntervalSeconds": settings.WATCHDOG_INTERVAL,
+        "backupSources": sum(item["backups"] for item in channels if item["online"]),
         "authRequired": bool(settings.ADMIN_TOKEN),
         "error": status.get("error"),
     }

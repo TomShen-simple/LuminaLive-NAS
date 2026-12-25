@@ -1,5 +1,7 @@
 import json
+import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -16,9 +18,14 @@ RESET = URLError(ConnectionResetError(10054, "reset"))
 
 class PlaylistMirrorTest(unittest.TestCase):
     def setUp(self) -> None:
-        patcher = mock.patch.object(resolver, "host_allowed", return_value=True)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        for patcher in (
+            mock.patch.object(resolver, "host_allowed", return_value=True),
+            mock.patch.object(resolver.settings, "SOURCE_CACHE_DIR", Path(directory.name) / "sources"),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def test_github_urls_get_mirrors_in_both_directions(self) -> None:
         self.assertEqual([RAW, GCORE], resolver.playlist_urls(RAW)[:2])
@@ -39,15 +46,33 @@ class PlaylistMirrorTest(unittest.TestCase):
             return M3U.encode("utf-8"), url
 
         with mock.patch.object(resolver, "fetch", side_effect=fetch), self.assertLogs("lumina.resolver") as logs:
-            result = resolver.fetch_playlist(RAW)
-        self.assertEqual(("gcore.jsdelivr.net", 1, ""), (result.served_by, result.entries, result.error))
+            text, info = resolver.load_source(RAW)
+        self.assertEqual(M3U, text)
+        self.assertEqual(("fresh", "gcore.jsdelivr.net", True, 1), (
+            info["state"], info["servedBy"], info["mirror"], info["entries"]
+        ))
+        self.assertNotIn("error", info)
         self.assertIn("连接被重置", "\n".join(logs.output))
+
+        # The mirror's copy is cached under the configured URL for the next outage.
+        with mock.patch.object(resolver, "fetch", side_effect=RESET), self.assertLogs("lumina.resolver"):
+            text, info = resolver.load_source(RAW)
+        self.assertEqual((M3U, "cached", "连接被重置"), (text, info["state"], info["error"]))
+
+    def test_unchanged_playlist_keeps_its_cache_fresh(self) -> None:
+        with mock.patch.object(resolver, "fetch", return_value=(M3U.encode("utf-8"), RAW)):
+            resolver.load_source(RAW)
+            cache = resolver._source_cache_path(RAW)
+            old = time.time() - resolver.settings.SOURCE_CACHE_MAX_AGE - 60
+            os.utime(cache, (old, old))
+            resolver.load_source(RAW)
+        self.assertGreater(cache.stat().st_mtime, time.time() - 60)
 
     def test_reports_failure_without_leaking_query(self) -> None:
         with mock.patch.object(resolver, "fetch", side_effect=RESET), self.assertLogs("lumina.resolver") as logs:
-            result = resolver.fetch_playlist("https://example.test/list.m3u?token=secret")
-        report = result.report()
-        self.assertFalse(report["ok"])
+            text, report = resolver.load_source("https://example.test/list.m3u?token=secret")
+        self.assertIsNone(text)
+        self.assertEqual("failed", report["state"])
         self.assertEqual("example.test/list.m3u", report["source"])
         self.assertEqual("连接被重置", report["error"])
         self.assertNotIn("secret", json.dumps(report) + "\n".join(logs.output))
@@ -56,8 +81,25 @@ class PlaylistMirrorTest(unittest.TestCase):
         with mock.patch.object(
             resolver, "fetch", return_value=(b"<html>blocked</html>", "https://example.test/list.m3u")
         ), self.assertLogs("lumina.resolver"):
-            result = resolver.fetch_playlist("https://example.test/list.m3u")
-        self.assertIn("M3U", result.error)
+            _, info = resolver.load_source("https://example.test/list.m3u")
+        self.assertEqual("failed", info["state"])
+        self.assertIn("M3U", info["error"])
+
+
+class WatchdogDeadlineTest(unittest.TestCase):
+    def test_all_steps_of_a_probe_share_one_deadline(self) -> None:
+        playlist = b"#EXTM3U\n#EXTINF:4.0,\nseg1.ts\n#EXTINF:4.0,\nseg2.ts\n"
+        segment = (b"\x47" + b"\x00" * 187) * 100
+        with mock.patch.object(resolver, "host_allowed", return_value=True), mock.patch.object(
+            resolver, "fetch", return_value=(playlist, "https://cdn.test/live.m3u8")
+        ) as fetch, mock.patch.object(
+            resolver, "fetch_sample", return_value=(segment, "https://cdn.test/seg1.ts", 50)
+        ) as sample:
+            started = time.monotonic()
+            self.assertTrue(resolver._alive("https://cdn.test/live.m3u8"))
+        deadline = fetch.call_args.kwargs["deadline"]
+        self.assertEqual(deadline, sample.call_args.kwargs["deadline"])
+        self.assertLessEqual(deadline - started, resolver.settings.PROBE_TIMEOUT + 1)
 
 
 class PlaylistReportTest(unittest.TestCase):
@@ -76,6 +118,8 @@ class PlaylistReportTest(unittest.TestCase):
                 STATUS_PATH=root / "status.json",
                 PLAYLIST_PATH=root / "yangshi.m3u",
                 LOCAL_M3U_PATH=root / "local.m3u",
+                SELECTION_PATH=root / "selection.json",
+                SOURCE_CACHE_DIR=root / "sources",
                 EXTRA_M3U_URLS=(),
             ), mock.patch.object(resolver, "load_config", return_value=self.config), mock.patch.object(
                 resolver, "host_allowed", return_value=True
@@ -84,9 +128,18 @@ class PlaylistReportTest(unittest.TestCase):
                 result = admin.dashboard()
         self.assertFalse(result["ok"])
         self.assertEqual(
-            [{"source": "example.test/list.m3u", "ok": False, "entries": 0, "servedBy": None, "error": "连接被重置"}],
-            result["playlists"],
+            [("https://example.test/list.m3u", "failed", "连接被重置")],
+            [(item["url"], item["state"], item["error"]) for item in result["sources"]["status"]],
         )
+
+    def test_dashboard_drops_reports_of_removed_sources(self) -> None:
+        kept = "https://example.test/list.m3u"
+        status = {"sources": [
+            {"id": resolver.source_id(kept), "state": "fresh"},
+            {"id": resolver.source_id("https://removed.test/list.m3u"), "state": "failed"},
+        ]}
+        self.assertEqual([kept], [item["url"] for item in admin.source_status(status, [kept])])
+
 
 
 if __name__ == "__main__":

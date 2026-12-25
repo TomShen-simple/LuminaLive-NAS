@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import ipaddress
 import json
 import logging
@@ -67,32 +68,10 @@ class Validated:
     throughput_mbps: float = 0.0
 
 
-@dataclass(frozen=True)
-class PlaylistResult:
-    """Outcome of downloading one configured remote playlist."""
-
-    url: str
-    text: str = ""
-    entries: int = 0
-    served_by: str = ""
-    error: str = ""
-
-    def report(self) -> dict:
-        # status.json is readable without a token: leave out credentials and queries.
-        parsed = urlparse(self.url)
-        return {
-            "source": f"{parsed.hostname or ''}{parsed.path}",
-            "ok": not self.error,
-            "entries": self.entries,
-            "servedBy": self.served_by or None,
-            "error": self.error or None,
-        }
-
-
 class RefreshError(RuntimeError):
-    def __init__(self, message: str, playlists: list[dict]) -> None:
+    def __init__(self, message: str, sources: list[dict]) -> None:
         super().__init__(message)
-        self.playlists = playlists
+        self.sources = sources
 
 
 def utc_now() -> str:
@@ -332,10 +311,16 @@ def choose_variant(manifest: str, base_url: str) -> str | None:
     return ranked[0][1] if ranked else None
 
 
-def _probe_segment(segment_url: str, deadline: float | None = None) -> tuple[str, float]:
+def _probe_segment(
+    segment_url: str,
+    sample_bytes: int | None = None,
+    min_mbps: float | None = None,
+    deadline: float | None = None,
+) -> tuple[str, float]:
     if not host_allowed(segment_url) or is_drm_url(segment_url):
         raise RuntimeError("segment host disallowed")
-    sample_bytes = settings.PROBE_SAMPLE_BYTES
+    sample_bytes = sample_bytes or settings.PROBE_SAMPLE_BYTES
+    min_mbps = settings.MIN_STREAM_MBPS if min_mbps is None else min_mbps
     segment, final_url, transfer_ms = fetch_sample(
         segment_url,
         sample_bytes=sample_bytes,
@@ -347,19 +332,29 @@ def _probe_segment(segment_url: str, deadline: float | None = None) -> tuple[str
     if len(segment) < 16_384 or not looks_like_video_payload(segment):
         raise RuntimeError("segment is not playable video")
     throughput_mbps = round((len(segment) * 8.0) / (transfer_ms * 1000.0), 2)
-    if throughput_mbps < settings.MIN_STREAM_MBPS:
+    if throughput_mbps < min_mbps:
         raise RuntimeError("segment throughput too low")
     return final_url, throughput_mbps
 
 
-def validate(url: str) -> Validated | None:
+def validate(
+    url: str,
+    sample_bytes: int | None = None,
+    min_mbps: float | None = None,
+) -> Validated | None:
+    """Return a validated stream, or None.
+
+    ``sample_bytes``/``min_mbps`` default to the full-scan settings; the
+    watchdog passes a smaller sample and no throughput floor so that it only
+    answers "does this stream still deliver clear video right now".
+    """
     if not host_allowed(url) or is_drm_url(url):
         return None
     started = time.monotonic()
     deadline = started + settings.PROBE_TIMEOUT
     try:
         if urlparse(url).path.lower().endswith(".ts"):
-            final_url, throughput_mbps = _probe_segment(url, deadline)
+            final_url, throughput_mbps = _probe_segment(url, sample_bytes, min_mbps, deadline)
             return Validated(
                 url=url,
                 elapsed_ms=round((time.monotonic() - started) * 1000),
@@ -386,7 +381,7 @@ def validate(url: str) -> Validated | None:
                     continue
                 chosen_uri = uris[-2] if len(uris) >= 2 else uris[-1]
                 segment_url = urljoin(media_url, chosen_uri)
-                probed_segment_url, throughput_mbps = _probe_segment(segment_url, deadline)
+                probed_segment_url, throughput_mbps = _probe_segment(segment_url, sample_bytes, min_mbps, deadline)
                 has_fallback = idx + 1 < len(targets)
                 if has_fallback and variant_bw > 0 and throughput_mbps < (variant_bw / 1_000_000.0) * 1.1:
                     continue
@@ -444,18 +439,42 @@ def describe_error(exc: BaseException) -> str:
         return "域名解析失败"
     if isinstance(reason, ssl.SSLError):
         return "HTTPS 握手失败"
-    if isinstance(reason, RuntimeError):
+    # Other exception types can quote the full URL, including a token.
+    if isinstance(reason, (RuntimeError, OSError)) and str(reason):
         return str(reason)[:120]
     return type(reason).__name__
 
 
-def fetch_playlist(source_url: str) -> PlaylistResult:
-    first_error = ""
+def source_id(url: str) -> str:
+    return hashlib.sha256(url.encode("utf-8")).hexdigest()[:20]
+
+
+def _source_cache_path(url: str) -> Path:
+    return settings.SOURCE_CACHE_DIR / f"{source_id(url)}.m3u"
+
+
+def load_source(source_url: str) -> tuple[str | None, dict]:
+    """Download one remote M3U: configured URL, then mirrors, then the cached copy.
+
+    Public lists are mostly hosted on GitHub, which is often unreachable from
+    mainland networks. Without a fallback a single failed download would leave
+    that round with no candidates at all.
+    """
+    parsed = urlparse(source_url)
+    # The report ends up in status.json and the log, so it names the source
+    # without its query, which may hold a token.
+    info: dict = {
+        "id": source_id(source_url),
+        "source": f"{parsed.hostname or ''}{parsed.path}",
+        "state": "failed",
+        "entries": 0,
+    }
     for url in playlist_urls(source_url):
-        host = urlparse(url).hostname or ""
+        host, path = urlparse(url).hostname or "", urlparse(url).path
         try:
+            # DNS failure or poisoning (e.g. GitHub resolving to 0.0.0.0) lands here.
             if not host_allowed(url):
-                raise RuntimeError("域名无法解析，或指向未放行的内网地址")
+                raise RuntimeError("DNS 解析失败或解析到内网地址")
             body, _ = fetch(url, 2_000_000, deadline=_deadline(settings.PLAYLIST_TIMEOUT))
             text = body.decode("utf-8-sig", errors="replace")
             entries = len(parse_m3u(text))
@@ -463,32 +482,65 @@ def fetch_playlist(source_url: str) -> PlaylistResult:
                 raise RuntimeError("内容不是有效的 M3U 列表")
         except (OSError, RuntimeError, ValueError, HTTPException) as exc:
             error = describe_error(exc)
-            LOG.warning("playlist download failed: host=%s path=%s reason=%s", host, urlparse(url).path, error)
-            first_error = first_error or error
+            LOG.warning("playlist download failed: host=%s path=%s reason=%s", host, path, error)
+            info.setdefault("error", error)
             continue
         if url != source_url:
-            LOG.info("playlist served by mirror: host=%s path=%s", host, urlparse(url).path)
-        return PlaylistResult(source_url, text=text, entries=entries, served_by=host)
-    return PlaylistResult(source_url, error=first_error)
+            LOG.info("playlist served by mirror: host=%s path=%s", host, path)
+        info.pop("error", None)
+        info.update(state="fresh", entries=entries, servedBy=host, mirror=url != source_url)
+        try:
+            cache = _source_cache_path(source_url)
+            if not atomic_write(cache, text):
+                os.utime(cache)  # unchanged content is still a fresh copy
+        except OSError:
+            pass
+        return text, info
+    cache = _source_cache_path(source_url)
+    try:
+        modified = cache.stat().st_mtime
+        if time.time() - modified <= settings.SOURCE_CACHE_MAX_AGE:
+            text = cache.read_text(encoding="utf-8", errors="replace")
+            info.update(
+                state="cached",
+                entries=len(parse_m3u(text)),
+                cachedAt=datetime.fromtimestamp(modified, timezone.utc).isoformat(timespec="seconds"),
+            )
+            LOG.info("playlist served from cache: source=%s cachedAt=%s", info["source"], info["cachedAt"])
+            return text, info
+    except OSError:
+        pass
+    return None, info
 
 
-def fetch_playlists(config: dict) -> list[PlaylistResult]:
-    source_urls = [str(value) for value in config["source_playlists"]] + list(settings.EXTRA_M3U_URLS)
-    if not source_urls:
-        return []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(source_urls))) as executor:
-        return list(executor.map(fetch_playlist, source_urls))
+def gather_candidates(
+    config: dict,
+    sticky: dict[str, list[str]] | None = None,
+) -> tuple[dict[str, list[Candidate]], list[dict]]:
+    """Return per-channel candidates and a per-source download report.
 
-
-def collect_candidates(
-    config: dict, playlists: list[PlaylistResult] | None = None
-) -> dict[str, list[Candidate]]:
+    ``sticky`` maps channel ids to URLs that were selected last round; they are
+    validated first and survive the MAX_CANDIDATES cut, which keeps channels on
+    a known-good stream instead of hopping between equivalent sources.
+    """
     lookup, _ = requested_channels(config)
+    sticky = sticky or {}
     result: dict[str, list[Candidate]] = {}
-    if playlists is None:
-        playlists = fetch_playlists(config)
-    for source_order, playlist in enumerate(playlists):
-        for candidate in parse_m3u(playlist.text, source_order):
+    source_urls = list(dict.fromkeys(
+        [str(value) for value in config["source_playlists"]] + list(settings.EXTRA_M3U_URLS)
+    ))
+    texts: list[str | None] = [None] * len(source_urls)
+    report: list[dict] = [{}] * len(source_urls)
+    if source_urls:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(source_urls))) as executor:
+            futures = {executor.submit(load_source, url): index for index, url in enumerate(source_urls)}
+            for future in concurrent.futures.as_completed(futures):
+                index = futures[future]
+                texts[index], report[index] = future.result()
+    for source_order, text in enumerate(texts):
+        if not text:
+            continue
+        for candidate in parse_m3u(text, source_order):
             record = lookup.get(candidate.name.casefold())
             if record:
                 result.setdefault(record["id"], []).append(candidate)
@@ -505,45 +557,154 @@ def collect_candidates(
             if candidate.url not in seen:
                 seen.add(candidate.url)
                 unique.append(candidate)
-        # Keep local.m3u candidates ahead of remote lists, and within each tier
-        # keep semantically identifiable URLs ahead of opaque relay numbers.
-        unique.sort(key=lambda item: (item.source_order >= 0, -channel_url_affinity(channel_id, item.url), item.source_order))
-        result[channel_id] = unique[: settings.MAX_CANDIDATES]
-    return result
+        preferred = sticky.get(channel_id, [])
+        # Keep local.m3u candidates ahead of remote lists, then last round's
+        # selection, then semantically identifiable URLs ahead of opaque relay
+        # numbers.
+        unique.sort(key=lambda item: (
+            item.source_order >= 0,
+            preferred.index(item.url) if item.url in preferred else len(preferred),
+            -channel_url_affinity(channel_id, item.url),
+            item.source_order,
+        ))
+        result[channel_id] = unique[: max(settings.MAX_CANDIDATES, len(preferred))]
+    return result, report
 
 
-def _candidate_rank(candidate: Candidate, checked: Validated, affinity: int) -> tuple[int, int, float, int]:
+def collect_candidates(config: dict) -> dict[str, list[Candidate]]:
+    return gather_candidates(config)[0]
+
+
+Rank = tuple[int, int, int, float, int]
+
+
+def _candidate_rank(candidate: Candidate, checked: Validated, affinity: int, sticky: bool = False) -> Rank:
     is_local = 1 if candidate.source_order < 0 else 0
-    healthy_affinity = affinity if (
-        checked.elapsed_ms <= 2_500
-        and (checked.throughput_mbps <= 0 or checked.throughput_mbps >= settings.MIN_STREAM_MBPS)
-    ) else 0
+    healthy = checked.elapsed_ms <= 2_500 and (
+        checked.throughput_mbps <= 0 or checked.throughput_mbps >= settings.MIN_STREAM_MBPS
+    )
+    healthy_affinity = affinity if healthy else 0
+    keep_previous = 1 if sticky and healthy else 0
     capped_mbps = min(checked.throughput_mbps, 20.0)
-    return (is_local, healthy_affinity, capped_mbps, -checked.elapsed_ms)
+    return (is_local, healthy_affinity, keep_previous, capped_mbps, -checked.elapsed_ms)
 
 
-def resolve_channel(channel_id: str, candidates: list[Candidate]) -> tuple[str, Validated | None]:
-    ordered = sorted(candidates, key=lambda item: item.source_order >= 0)
-    best: Validated | None = None
-    best_rank: tuple[int, int, float, int] | None = None
-    best_is_local = False
-    for candidate in ordered:
-        if best is not None and best_is_local and candidate.source_order >= 0:
+def _host(url: str) -> str:
+    return (urlparse(url).hostname or "").lower()
+
+
+def _pick_backups(ranked: list[tuple[Rank, Candidate, Validated]], count: int) -> list[tuple[Rank, Candidate, Validated]]:
+    """Primary first, then backups preferring hosts not already chosen.
+
+    A backup on the same host as the primary usually dies together with it.
+    """
+    if not ranked:
+        return []
+    chosen = [ranked[0]]
+    hosts = {_host(ranked[0][2].url)}
+    rest = ranked[1:]
+    for item in rest:
+        if len(chosen) > count:
             break
+        if _host(item[2].url) not in hosts:
+            chosen.append(item)
+            hosts.add(_host(item[2].url))
+    for item in rest:
+        if len(chosen) > count:
+            break
+        if item not in chosen:
+            chosen.append(item)
+    return chosen
+
+
+def resolve_channel_ranked(
+    channel_id: str,
+    candidates: list[Candidate],
+    previous_primary: str | None = None,
+) -> tuple[str, list[tuple[Candidate, Validated]]]:
+    """Validate candidates and return the primary plus up to BACKUP_SOURCES backups."""
+    want = 1 + settings.BACKUP_SOURCES
+    ordered = sorted(candidates, key=lambda item: item.source_order >= 0)
+    ranked: list[tuple[Rank, Candidate, Validated]] = []
+    for candidate in ordered:
+        if ranked and len(ranked) >= want:
+            best_rank, best_candidate, best_checked = max(ranked, key=lambda item: item[0])
+            good_enough = (
+                best_candidate.source_order < 0
+                or best_rank[2] == 1
+                or (best_rank[1] > 0 and best_checked.elapsed_ms <= 800 and (
+                    best_checked.throughput_mbps <= 0 or best_checked.throughput_mbps >= 8.0
+                ))
+            )
+            if good_enough:
+                break
         checked = validate(candidate.url)
         if not checked:
             continue
         affinity = channel_url_affinity(channel_id, candidate.url)
-        rank = _candidate_rank(candidate, checked, affinity)
-        if best_rank is None or rank > best_rank:
-            best = checked
-            best_rank = rank
-            best_is_local = candidate.source_order < 0
-            if candidate.source_order >= 0 and affinity > 0 and checked.elapsed_ms <= 800 and (
-                checked.throughput_mbps <= 0 or checked.throughput_mbps >= 8.0
-            ):
-                break
-    return channel_id, best
+        sticky = previous_primary is not None and candidate.url == previous_primary
+        ranked.append((_candidate_rank(candidate, checked, affinity, sticky), candidate, checked))
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    return channel_id, [(candidate, checked) for _, candidate, checked in _pick_backups(ranked, settings.BACKUP_SOURCES)]
+
+
+def resolve_channel(channel_id: str, candidates: list[Candidate]) -> tuple[str, Validated | None]:
+    _, ranked = resolve_channel_ranked(channel_id, candidates)
+    return channel_id, (ranked[0][1] if ranked else None)
+
+
+def _selection_entry(candidate: Candidate | None, checked: Validated, local: bool | None = None) -> dict:
+    return {
+        "url": checked.url,
+        "validationMs": checked.elapsed_ms,
+        "throughputMbps": checked.throughput_mbps,
+        "local": bool(candidate.source_order < 0) if candidate is not None else bool(local),
+    }
+
+
+def load_selection() -> dict[str, list[dict]]:
+    try:
+        data = json.loads(settings.SELECTION_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    channels = data.get("channels") if isinstance(data, dict) else None
+    if not isinstance(channels, dict):
+        return {}
+    result: dict[str, list[dict]] = {}
+    for channel_id, entries in channels.items():
+        if isinstance(entries, list):
+            valid = [item for item in entries if isinstance(item, dict) and isinstance(item.get("url"), str)]
+            if valid:
+                result[str(channel_id)] = valid
+    return result
+
+
+def save_selection(channels: dict[str, list[dict]]) -> None:
+    payload = {"version": 1, "updatedAt": utc_now(), "channels": dict(sorted(channels.items()))}
+    atomic_write(settings.SELECTION_PATH, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+
+
+def _entry_validated(entry: dict) -> Validated:
+    return Validated(
+        url=entry["url"],
+        elapsed_ms=int(entry.get("validationMs") or 0),
+        media_url=entry["url"],
+        segment_url="",
+        throughput_mbps=float(entry.get("throughputMbps") or 0.0),
+    )
+
+
+def channel_status(entries: list[dict], switched_at: str | None = None) -> dict:
+    primary = entries[0]
+    status = {
+        "upstreamHost": urlparse(primary["url"]).hostname,
+        "validationMs": primary.get("validationMs"),
+        "throughputMbps": primary.get("throughputMbps"),
+        "backups": len(entries) - 1,
+    }
+    if switched_at:
+        status["switchedAt"] = switched_at
+    return status
 
 
 def atomic_write(path: Path, content: str) -> bool:
@@ -596,37 +757,117 @@ def render(config: dict, selected: dict[str, Validated]) -> str:
 def refresh() -> dict:
     started = time.monotonic()
     config = load_config()
-    playlists = fetch_playlists(config)
-    reports = [playlist.report() for playlist in playlists]
-    pool = collect_candidates(config, playlists)
-    selected: dict[str, Validated] = {}
+    previous = load_selection()
+    sticky = {channel_id: [entry["url"] for entry in entries] for channel_id, entries in previous.items()}
+    pool, sources = gather_candidates(config, sticky)
+    selection: dict[str, list[dict]] = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=settings.CHANNEL_WORKERS) as executor:
-        futures = [executor.submit(resolve_channel, channel_id, values) for channel_id, values in pool.items()]
+        futures = [
+            executor.submit(
+                resolve_channel_ranked,
+                channel_id,
+                values,
+                previous.get(channel_id, [{}])[0].get("url"),
+            )
+            for channel_id, values in pool.items()
+        ]
         for future in concurrent.futures.as_completed(futures):
-            channel_id, checked = future.result()
-            if checked:
-                selected[channel_id] = checked
-    if not selected:
-        raise RefreshError("no playable channels found; previous playlist kept", reports)
-    rendered = render(config, selected)
+            channel_id, ranked = future.result()
+            if ranked:
+                selection[channel_id] = [_selection_entry(candidate, checked) for candidate, checked in ranked]
+    if not selection:
+        raise RefreshError("no playable channels found; previous playlist kept", sources)
+    rendered = render(config, {channel_id: _entry_validated(entries[0]) for channel_id, entries in selection.items()})
     backup_playlist()
     changed = atomic_write(settings.PLAYLIST_PATH, rendered)
+    save_selection(selection)
+    kept = sum(
+        1 for channel_id, entries in selection.items()
+        if previous.get(channel_id) and previous[channel_id][0]["url"] == entries[0]["url"]
+    )
     status = {
         "ok": True,
         "updatedAt": utc_now(),
         "elapsedSeconds": round(time.monotonic() - started, 1),
-        "published": len(selected),
+        "published": len(selection),
         "requested": sum(len(group.get("channels", [])) for group in config["groups"]),
         "changed": changed,
-        "playlists": reports,
-        "channels": {
-            channel_id: {
-                "upstreamHost": urlparse(item.url).hostname,
-                "validationMs": item.elapsed_ms,
-                "throughputMbps": item.throughput_mbps,
-            }
-            for channel_id, item in sorted(selected.items())
-        },
+        "keptPrevious": kept,
+        "backupSources": sum(len(entries) - 1 for entries in selection.values()),
+        "sources": sources,
+        "channels": {channel_id: channel_status(entries) for channel_id, entries in sorted(selection.items())},
     }
     atomic_write(settings.STATUS_PATH, json.dumps(status, ensure_ascii=False, indent=2) + "\n")
     return status
+
+
+def _alive(url: str) -> bool:
+    return validate(url, sample_bytes=settings.WATCHDOG_SAMPLE_BYTES, min_mbps=0.0) is not None
+
+
+def _watch_channel(channel_id: str, entries: list[dict]) -> tuple[str, list[dict], str]:
+    """Re-check the primary; promote the first working backup if it is dead.
+
+    The primary gets one immediate retry so a single dropped request does not
+    cause a switch. A dead primary is dropped; the next full scan refills the
+    backup list.
+    """
+    if _alive(entries[0]["url"]) or _alive(entries[0]["url"]):
+        return channel_id, entries, "ok"
+    for index, backup in enumerate(entries[1:], start=1):
+        if _alive(backup["url"]):
+            remaining = [entry for position, entry in enumerate(entries[1:], start=1) if position != index]
+            return channel_id, [backup, *remaining], "switched"
+    return channel_id, entries, "down"
+
+
+def watchdog() -> dict:
+    """Quick health pass over the published streams between full scans."""
+    started = time.monotonic()
+    config = load_config()
+    _, ordered = requested_channels(config)
+    wanted = {channel_id for _, channel_id in ordered}
+    selection = load_selection()
+    targets = {channel_id: entries for channel_id, entries in selection.items() if channel_id in wanted}
+    report = {"lastRunAt": utc_now(), "checked": len(targets), "switched": [], "down": []}
+    if not targets:
+        report["elapsedSeconds"] = round(time.monotonic() - started, 1)
+        return report
+    with concurrent.futures.ThreadPoolExecutor(max_workers=settings.CHANNEL_WORKERS) as executor:
+        futures = [executor.submit(_watch_channel, channel_id, entries) for channel_id, entries in targets.items()]
+        results = [future.result() for future in concurrent.futures.as_completed(futures)]
+    for channel_id, entries, outcome in results:
+        if outcome == "switched":
+            selection[channel_id] = entries
+            report["switched"].append(channel_id)
+        elif outcome == "down":
+            report["down"].append(channel_id)
+    report["switched"].sort()
+    report["down"].sort()
+    if report["switched"]:
+        rendered = render(config, {channel_id: _entry_validated(entries[0]) for channel_id, entries in selection.items()})
+        atomic_write(settings.PLAYLIST_PATH, rendered)
+        save_selection(selection)
+    report["elapsedSeconds"] = round(time.monotonic() - started, 1)
+    _record_watchdog(report, selection)
+    return report
+
+
+def _record_watchdog(report: dict, selection: dict[str, list[dict]]) -> None:
+    try:
+        status = json.loads(settings.STATUS_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    if not isinstance(status, dict) or not isinstance(status.get("channels"), dict):
+        return
+    channels = status["channels"]
+    for channel_id in report["switched"]:
+        channels[channel_id] = channel_status(selection[channel_id], switched_at=report["lastRunAt"])
+    for channel_id, value in channels.items():
+        if isinstance(value, dict):
+            if channel_id in report["down"]:
+                value["down"] = True
+            else:
+                value.pop("down", None)
+    status["watchdog"] = report
+    atomic_write(settings.STATUS_PATH, json.dumps(status, ensure_ascii=False, indent=2) + "\n")
